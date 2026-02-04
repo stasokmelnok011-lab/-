@@ -1,0 +1,249 @@
+import telebot
+import random
+import time
+from telebot import types
+from threading import Timer
+import os
+
+TOKEN = os.environ.get("8226528973:AAHH6frEnP-IjSd23Wdmi1eAwDWcOuKaQwk")  # В Railway токен хранится в переменной окружения
+bot = telebot.TeleBot(TOKEN)
+
+games = {}
+last_messages = {}  # chat_id: timestamp последнего сообщения
+WAIT_TIME = 30  # секунда ожидания старта игры
+NIGHT_DURATION = 30  # секунды на ночь
+VOTE_DURATION = 30   # секунды на голосование
+
+ROLE_NAMES = {
+    "architect": "🕶 Архитектор",
+    "kent": "🤝 Кент Архитектора",
+    "oper": "🕵️ Опер",
+    "junior_oper": "🧑‍✈️ Младший Опер",
+    "chief_doctor": "💉 Глав Врач",
+    "doctor": "🩺 Врач",
+    "doll": "💖 Куколка",
+    "hobo": "🍺 Бродяга",
+    "maniac": "🔪 Гнездилов",
+    "kumanek": "🛡 Куманек",
+    "civilian": "👷 Работяга"
+}
+
+class Game:
+    def __init__(self, chat_id):
+        self.chat_id = chat_id
+        self.players = {}   # user_id: name
+        self.roles = {}
+        self.alive = set()
+        self.phase = "waiting"
+        self.night_actions = {}
+        self.votes = {}
+        self.mafia_chat = []
+        self.timer = None
+        self.waiting_time = WAIT_TIME
+
+# ======================= Кнопки и меню =======================
+
+def start_menu(chat_id):
+    markup = types.InlineKeyboardMarkup()
+    markup.add(types.InlineKeyboardButton("Создать игру 🎲", callback_data="newgame"))
+    markup.add(types.InlineKeyboardButton("Войти в игру ✅", callback_data="join"))
+    markup.add(types.InlineKeyboardButton("Статус игры 📊", callback_data="status"))
+    bot.send_message(chat_id, "Выберите действие:", reply_markup=markup)
+
+@bot.callback_query_handler(func=lambda c: True)
+def handle_buttons(call):
+    chat_id = call.message.chat.id
+    user_id = call.from_user.id
+    game = games.get(chat_id)
+
+    if call.data == "newgame":
+        if chat_id in games:
+            bot.answer_callback_query(call.id, "Игра уже создана!")
+            return
+        games[chat_id] = Game(chat_id)
+        bot.answer_callback_query(call.id, "Новая игра создана!")
+        bot.send_message(chat_id, "Игра создана! Ждём игроков...")
+        start_wait_timer(games[chat_id])
+    
+    elif call.data == "join":
+        if not game:
+            bot.answer_callback_query(call.id, "Сначала создайте игру!")
+            return
+        if user_id in game.players:
+            bot.answer_callback_query(call.id, "Вы уже в игре!")
+            return
+        game.players[user_id] = call.from_user.first_name
+        game.alive.add(user_id)
+        bot.answer_callback_query(call.id, "Вы вошли в игру ✅")
+        bot.send_message(chat_id, f"{call.from_user.first_name} вошёл в игру!")
+
+    elif call.data == "status":
+        if not game:
+            bot.answer_callback_query(call.id, "Нет активной игры")
+            return
+        alive_names = [game.players[uid] for uid in game.alive]
+        bot.send_message(chat_id,
+            f"📊 Статус игры\nФаза: {game.phase}\nЖивые игроки:\n" + "\n".join(alive_names))
+
+# ======================= Таймер старта =======================
+
+def start_wait_timer(game):
+    def countdown():
+        while game.waiting_time > 0:
+            time.sleep(1)
+            game.waiting_time -= 1
+        start_game(game)
+    game.timer = Timer(1, countdown)
+    game.timer.start()
+
+def start_game(game):
+    if len(game.players) < 4:
+        bot.send_message(game.chat_id, "Для игры нужно минимум 4 игрока.")
+        return
+    assign_roles(game)
+    game.phase = "night"
+    bot.send_message(game.chat_id, "🌙 Игра началась! Наступает ночь...")
+    send_night_buttons(game)
+    # Ночная фаза 30 секунд
+    Timer(NIGHT_DURATION, resolve_night, args=[game]).start()
+
+# ======================= Назначение ролей =======================
+
+def assign_roles(game):
+    player_ids = list(game.players.keys())
+    random.shuffle(player_ids)
+    count = len(player_ids)
+    roles_list = ["architect","oper","junior_oper","chief_doctor","doctor","doll","hobo","maniac","kumanek"]
+    if count > 10:
+        roles_list.append("kent")
+    while len(roles_list) < count:
+        roles_list.append("civilian")
+    random.shuffle(roles_list)
+    for uid, role in zip(player_ids, roles_list):
+        game.roles[uid] = role
+        bot.send_message(uid, f"🎭 Ваша роль: {ROLE_NAMES[role]}")
+
+    # Анонимный чат мафии
+    mafia_ids = [uid for uid in player_ids if game.roles[uid] in ["architect","kent"]]
+    game.mafia_chat = mafia_ids
+    if len(mafia_ids) > 1:
+        for uid in mafia_ids:
+            others = [game.players[mid] for mid in mafia_ids if mid != uid]
+            bot.send_message(uid, "🤫 Анонимный чат мафии с: " + ", ".join(others))
+
+# ======================= Ограничение сообщений =======================
+
+@bot.message_handler(func=lambda message: True)
+def limit_messages(message):
+    chat_id = message.chat.id
+    now = time.time()
+    last = last_messages.get(chat_id, 0)
+    if message.text.startswith("/"):
+        return
+    if now - last < 4:
+        try:
+            bot.delete_message(chat_id, message.message_id)
+        except:
+            pass
+        return
+    last_messages[chat_id] = now
+
+# ======================= Ночные действия =======================
+
+def send_night_buttons(game):
+    game.night_actions = {}
+    for uid in game.alive:
+        role = game.roles.get(uid)
+        if role in ROLE_NAMES:
+            markup = types.InlineKeyboardMarkup()
+            for target_id, name in game.players.items():
+                if target_id != uid and target_id in game.alive:
+                    markup.add(types.InlineKeyboardButton(text=name, callback_data=f"night:{game.chat_id}:{uid}:{target_id}"))
+            bot.send_message(uid, "🌙 Выберите игрока:", reply_markup=markup)
+
+@bot.callback_query_handler(func=lambda call: call.data.startswith("night:"))
+def handle_night_action(call):
+    _, chat_id, actor_id, target_id = call.data.split(":")
+    chat_id = int(chat_id)
+    actor_id = int(actor_id)
+    target_id = int(target_id)
+    game = games.get(chat_id)
+    if not game: return
+    game.night_actions[actor_id] = target_id
+    bot.answer_callback_query(call.id, "Выбор принят ✅")
+
+# ======================= Обработка ночи =======================
+
+def resolve_night(game):
+    # Пример убийств мафии
+    messages = []
+    mafia_targets = [game.night_actions[uid] for uid in game.mafia_chat if uid in game.night_actions]
+    if mafia_targets:
+        victim_id = random.choice(mafia_targets)
+        game.alive.discard(victim_id)
+        messages.append(f"⚰️ {game.players[victim_id]} был убит ночью!")
+    for msg in messages:
+        bot.send_message(game.chat_id, msg)
+    # Начало голосования
+    start_voting(game)
+    Timer(VOTE_DURATION, resolve_votes, args=[game]).start()
+
+# ======================= Голосование =======================
+
+def start_voting(game):
+    game.phase = "voting"
+    game.votes = {}
+    markup = types.InlineKeyboardMarkup()
+    for uid, name in game.players.items():
+        if uid in game.alive:
+            markup.add(types.InlineKeyboardButton(text=name, callback_data=f"vote:{game.chat_id}:{uid}"))
+    bot.send_message(game.chat_id, "Началось голосование! 😈", reply_markup=markup)
+
+@bot.callback_query_handler(func=lambda call: call.data.startswith("vote:"))
+def handle_vote(call):
+    _, chat_id, voted_id = call.data.split(":")
+    chat_id = int(chat_id)
+    voted_id = int(voted_id)
+    game = games.get(chat_id)
+    if not game or game.phase != "voting": return
+    voter_id = call.from_user.id
+    if voter_id in game.votes:
+        bot.answer_callback_query(call.id, "Вы уже голосовали ✅")
+        return
+    game.votes[voter_id] = voted_id
+    bot.answer_callback_query(call.id, f"Голос принят за {game.players[int(voted_id)]}")
+
+def resolve_votes(game):
+    if not game.votes:
+        return
+    tally = {}
+    for voted_id in game.votes.values():
+        tally[voted_id] = tally.get(voted_id, 0) + 1
+    victim = max(tally, key=tally.get)
+    game.alive.discard(victim)
+    bot.send_message(game.chat_id, f"⚰️ {game.players[victim]} выбывает из игры!")
+    check_win(game)
+    # Следующая ночь
+    game.phase = "night"
+    send_night_buttons(game)
+    Timer(NIGHT_DURATION, resolve_night, args=[game]).start()
+
+# ======================= Проверка победы =======================
+
+def check_win(game):
+    mafia_alive = [uid for uid in game.alive if game.roles.get(uid) in ["architect","kent"]]
+    civ_alive = [uid for uid in game.alive if game.roles.get(uid) not in ["architect","kent"]]
+    if not mafia_alive:
+        bot.send_message(game.chat_id, "🎉 Мирные победили! Игра завершена.")
+        del games[game.chat_id]
+    elif len(mafia_alive) >= len(civ_alive):
+        bot.send_message(game.chat_id, "😈 Мафия победила! Игра завершена.")
+        del games[game.chat_id]
+
+# ======================= Старт бота =======================
+
+@bot.message_handler(commands=['menu'])
+def menu(message):
+    start_menu(message.chat.id)
+
+bot.polling()
